@@ -1,0 +1,18 @@
+services:
+  qqbot:
+    image: ghcr.io/iboytech/qqbot:latest
+    # Or build locally:
+    # build: .
+    container_name: qqbot
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "5707"
+      QQ_APP_ID: "YOUR_QQ_APP_ID"
+      QQ_APP_SECRET: "YOUR_QQ_CLIENT_SECRET"
+      ONEBOT_ACCESS_TOKEN: "YOUR_STRONG_TOKEN"
+      DEFAULT_OPENID: "YOUR_USER_OPENID"
+      USER_MAP_JSON: '{"123456789":"YOUR_USER_OPENID"}'
+      GROUP_MAP_JSON: '{}'
+    ports:
+      - "127.0.0.1:15708:5707"

@@ -1,0 +1,4 @@
+# Keep real credentials local and never commit them
+docker-compose.yml
+.env
+*.bak
