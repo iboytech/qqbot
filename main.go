@@ -24,6 +24,7 @@ type Config struct {
 	UserMap       map[string]string
 	GroupMap      map[string]string
 	Port          string
+	BotNickname   string
 }
 
 type TokenCache struct {
@@ -100,6 +101,10 @@ func loadConfig() Config {
 	if appID == "" || secret == "" {
 		log.Fatal("QQ_APP_ID and QQ_APP_SECRET are required")
 	}
+	nickname := os.Getenv("BOT_NICKNAME")
+	if nickname == "" {
+		nickname = "QQBot"
+	}
 	return Config{
 		AppID:         appID,
 		AppSecret:     secret,
@@ -108,6 +113,7 @@ func loadConfig() Config {
 		UserMap:       userMap,
 		GroupMap:      groupMap,
 		Port:          port,
+		BotNickname:   nickname,
 	}
 }
 
@@ -361,21 +367,62 @@ func sendQQMedia(targetType, openid string, fileType int, mediaURL, fileData, ca
 	return sendQQPayload(targetType, openid, msgPayload)
 }
 
+
+var (
+	botNickMu sync.Mutex
+	botNick   string
+)
+
+func getBotNickname() string {
+	if cfg.BotNickname != "" && cfg.BotNickname != "QQBot" {
+		return cfg.BotNickname
+	}
+	botNickMu.Lock()
+	defer botNickMu.Unlock()
+	if botNick != "" {
+		return botNick
+	}
+	res, err := callQQAPI(http.MethodGet, "https://api.sgroup.qq.com/users/@me", nil)
+	if err == nil {
+		if name, ok := res["username"].(string); ok && strings.TrimSpace(name) != "" {
+			botNick = strings.TrimSpace(name)
+			log.Printf("[bot] fetched nickname from QQ API: %s", botNick)
+			return botNick
+		}
+	}
+	return "QQBot"
+}
+
 func writeJSON(w http.ResponseWriter, code int, obj any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(obj)
 }
 
-func checkAuth(r *http.Request) bool {
+func writeFail(w http.ResponseWriter, httpCode, retcode int, msg string) {
+	writeJSON(w, httpCode, map[string]any{
+		"status":  "failed",
+		"retcode": retcode,
+		"data":    nil,
+		"message": msg,
+		"wording": msg,
+	})
+}
+
+// checkAuth returns (httpStatus, retcode, errMsg); httpStatus == 0 means authorized.
+func checkAuth(r *http.Request) (int, int, string) {
 	if cfg.AccessToken == "" {
-		return true
+		return 0, 0, ""
 	}
-	if r.URL.Query().Get("access_token") == cfg.AccessToken {
-		return true
+	qsToken := r.URL.Query().Get("access_token")
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if qsToken == "" && authHeader == "" {
+		return http.StatusUnauthorized, 1401, "missing access_token"
 	}
-	auth := r.Header.Get("Authorization")
-	return auth == "Bearer "+cfg.AccessToken || auth == "Token "+cfg.AccessToken || auth == cfg.AccessToken
+	if qsToken == cfg.AccessToken || authHeader == "Bearer "+cfg.AccessToken || authHeader == "Token "+cfg.AccessToken || authHeader == cfg.AccessToken {
+		return 0, 0, ""
+	}
+	return http.StatusForbidden, 1403, "invalid access_token"
 }
 
 func parseBody(r *http.Request) map[string]any {
@@ -433,7 +480,7 @@ func dispatchSend(w http.ResponseWriter, r *http.Request, body map[string]any, t
 		res, err := sendQQPayload(targetType, openid, payload)
 		if err != nil {
 			log.Printf("[send/%s/md] err: %v", targetType, err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"status": "failed", "retcode": 1500, "message": err.Error()})
+			writeFail(w, http.StatusInternalServerError, 1500, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"message_id": res["id"]}})
@@ -454,7 +501,7 @@ func dispatchSend(w http.ResponseWriter, r *http.Request, body map[string]any, t
 	}
 	if err != nil {
 		log.Printf("[send/%s] err: %v", targetType, err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"status": "failed", "retcode": 1500, "message": err.Error()})
+		writeFail(w, http.StatusInternalServerError, 1500, err.Error())
 		return
 	}
 	log.Printf("[send/%s] ok openid=%s... msg_id=%v", targetType, openid[:8], res["id"])
@@ -471,8 +518,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 		return
 	}
-	if !checkAuth(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"status": "failed", "retcode": 1401, "message": "unauthorized"})
+	if code, rc, msg := checkAuth(r); code != 0 {
+		writeFail(w, code, rc, msg)
 		return
 	}
 
@@ -486,7 +533,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 				"online":   true,
 				"good":     true,
 				"user_id":  uid,
-				"nickname": "AstrBot",
+				"nickname": getBotNickname(),
 			},
 		})
 
@@ -496,7 +543,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			"retcode": 0,
 			"data": map[string]any{
 				"app_name":         "qqbot-go",
-				"app_version":      "1.1.0",
+				"app_version":      "1.2.0",
 				"protocol_version": "v11",
 			},
 		})
@@ -539,7 +586,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		}
 		openid, err := resolveUserOpenID(userID)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+			writeFail(w, http.StatusBadRequest, 1400, err.Error())
 			return
 		}
 		dispatchSend(w, r, body, "users", openid)
@@ -552,7 +599,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		}
 		openid, err := resolveGroupOpenID(groupID)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+			writeFail(w, http.StatusBadRequest, 1400, err.Error())
 			return
 		}
 		dispatchSend(w, r, body, "groups", openid)
@@ -570,7 +617,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		if msgType == "group" || (msgType == "" && stringifyID(groupID) != "") {
 			openid, err := resolveGroupOpenID(groupID)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+				writeFail(w, http.StatusBadRequest, 1400, err.Error())
 				return
 			}
 			dispatchSend(w, r, body, "groups", openid)
@@ -582,7 +629,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		}
 		openid, err := resolveUserOpenID(userID)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+			writeFail(w, http.StatusBadRequest, 1400, err.Error())
 			return
 		}
 		dispatchSend(w, r, body, "users", openid)
@@ -594,7 +641,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			msgID = r.URL.Query().Get("message_id")
 		}
 		if msgID == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": "message_id is required"})
+			writeFail(w, http.StatusBadRequest, 1400, "message_id is required")
 			return
 		}
 		targetType := "users"
@@ -608,14 +655,14 @@ func handler(w http.ResponseWriter, r *http.Request) {
 				targetType = "groups"
 				openid, err = resolveGroupOpenID(g)
 				if err != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+					writeFail(w, http.StatusBadRequest, 1400, err.Error())
 					return
 				}
 			} else {
 				var err error
 				openid, err = resolveUserOpenID(body["user_id"])
 				if err != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+					writeFail(w, http.StatusBadRequest, 1400, err.Error())
 					return
 				}
 			}
@@ -623,7 +670,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		delURL := fmt.Sprintf("https://api.sgroup.qq.com/v2/%s/%s/messages/%s", targetType, openid, msgID)
 		if _, err := callQQAPI(http.MethodDelete, delURL, nil); err != nil {
 			log.Printf("[delete_msg] err: %v", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"status": "failed", "retcode": 1500, "message": err.Error()})
+			writeFail(w, http.StatusInternalServerError, 1500, err.Error())
 			return
 		}
 		log.Printf("[delete_msg] ok target=%s msg_id=%s", targetType, msgID)
@@ -645,7 +692,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			openid, err = resolveUserOpenID(userID)
 		}
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+			writeFail(w, http.StatusBadRequest, 1400, err.Error())
 			return
 		}
 		fileType := 1
@@ -655,7 +702,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		res, err := sendQQMedia(targetType, openid, fileType, strField(body, "url"), strField(body, "file_data"), strField(body, "content"))
 		if err != nil {
 			log.Printf("[%s] err: %v", path, err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"status": "failed", "retcode": 1500, "message": err.Error()})
+			writeFail(w, http.StatusInternalServerError, 1500, err.Error())
 			return
 		}
 		log.Printf("[%s] ok target=%s file_type=%d msg_id=%v", path, targetType, fileType, res["id"])
@@ -673,7 +720,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			openid, err = resolveUserOpenID(body["user_id"])
 		}
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+			writeFail(w, http.StatusBadRequest, 1400, err.Error())
 			return
 		}
 		content := trimText(strField(body, "content"))
@@ -684,7 +731,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		res, err := sendQQPayload(targetType, openid, payload)
 		if err != nil {
 			log.Printf("[send_markdown] err: %v", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"status": "failed", "retcode": 1500, "message": err.Error()})
+			writeFail(w, http.StatusInternalServerError, 1500, err.Error())
 			return
 		}
 		log.Printf("[send_markdown] ok target=%s msg_id=%v", targetType, res["id"])
@@ -694,7 +741,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		body := parseBody(r)
 		openid, err := resolveUserOpenID(body["user_id"])
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"status": "failed", "retcode": 1400, "message": err.Error()})
+			writeFail(w, http.StatusBadRequest, 1400, err.Error())
 			return
 		}
 		title := strField(body, "title")
@@ -734,14 +781,14 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		res, err := sendQQPayload("users", openid, payload)
 		if err != nil {
 			log.Printf("[send_approval] err: %v", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"status": "failed", "retcode": 1500, "message": err.Error()})
+			writeFail(w, http.StatusInternalServerError, 1500, err.Error())
 			return
 		}
 		log.Printf("[send_approval] ok approval_id=%s msg_id=%v", approvalID, res["id"])
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"message_id": res["id"]}})
 
 	default:
-		writeJSON(w, http.StatusNotFound, map[string]any{"status": "failed", "retcode": 1404, "message": "unsupported action: " + path})
+		writeFail(w, http.StatusNotFound, 1404, "unsupported action: " + path)
 	}
 }
 
@@ -752,7 +799,7 @@ func main() {
 		Handler:           http.HandlerFunc(handler),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	log.Printf("qqbot-go v1.1.0 listening on 0.0.0.0:%s", cfg.Port)
+	log.Printf("qqbot-go v1.2.0 listening on 0.0.0.0:%s", cfg.Port)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
