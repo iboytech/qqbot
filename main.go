@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -425,24 +426,131 @@ func checkAuth(r *http.Request) (int, int, string) {
 	return http.StatusForbidden, 1403, "invalid access_token"
 }
 
+var (
+	looseUserIDRe  = regexp.MustCompile(`"user_id"\s*:\s*"?(\d+)"?`)
+	looseGroupIDRe = regexp.MustCompile(`"group_id"\s*:\s*"?(\d+)"?`)
+	looseMsgKeyRe  = regexp.MustCompile(`"message"\s*:\s*"`)
+)
+
+// escapeJSONControlChars escapes raw control bytes (e.g. unescaped \n/\r/\t from template webhooks)
+// inside JSON string literals so json.Unmarshal can recover the payload.
+func escapeJSONControlChars(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw) + 16)
+	inStr := false
+	escaped := false
+	for _, b := range raw {
+		if !inStr {
+			if b == '"' {
+				inStr = true
+			}
+			out.WriteByte(b)
+			continue
+		}
+		if escaped {
+			out.WriteByte(b)
+			escaped = false
+			continue
+		}
+		if b == '\\' {
+			out.WriteByte(b)
+			escaped = true
+			continue
+		}
+		if b == '"' {
+			inStr = false
+			out.WriteByte(b)
+			continue
+		}
+		switch b {
+		case '\n':
+			out.WriteString(`\n`)
+		case '\r':
+			out.WriteString(`\r`)
+		case '\t':
+			out.WriteString(`\t`)
+		default:
+			if b < 0x20 {
+				fmt.Fprintf(&out, `\u%04x`, b)
+			} else {
+				out.WriteByte(b)
+			}
+		}
+	}
+	return out.Bytes()
+}
+
+// extractLooseJSONFields extracts common OneBot fields when raw JSON still fails
+// (e.g. unescaped double quotes inside "message").
+func extractLooseJSONFields(raw []byte) map[string]any {
+	res := map[string]any{}
+	s := string(raw)
+	if m := looseUserIDRe.FindStringSubmatch(s); len(m) == 2 {
+		res["user_id"] = m[1]
+	}
+	if m := looseGroupIDRe.FindStringSubmatch(s); len(m) == 2 {
+		res["group_id"] = m[1]
+	}
+	if loc := looseMsgKeyRe.FindStringIndex(s); loc != nil {
+		rest := s[loc[1]:]
+		end := strings.LastIndex(rest, `"`)
+		if end > 0 {
+			msg := rest[:end]
+			msg = strings.NewReplacer(`\n`, "\n", `\r`, "\r", `\t`, "\t", `\"`, `"`, `\\`, `\`).Replace(msg)
+			res["message"] = msg
+		}
+	}
+	return res
+}
+
 func parseBody(r *http.Request) map[string]any {
 	res := map[string]any{}
 	if r.Body == nil {
 		return res
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 15<<20))
-	if len(bytes.TrimSpace(raw)) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return res
 	}
-	if err := json.Unmarshal(raw, &res); err == nil {
+	if err := json.Unmarshal(trimmed, &res); err == nil {
 		return res
-	}
-	if err := r.ParseForm(); err == nil {
-		for k, v := range r.PostForm {
-			if len(v) > 0 {
-				res[k] = v[0]
-			}
+	} else if trimmed[0] == '{' {
+		sanitized := escapeJSONControlChars(trimmed)
+		if err2 := json.Unmarshal(sanitized, &res); err2 == nil {
+			log.Printf("[parseBody] recovered malformed json (escaped control chars), len=%d", len(trimmed))
+			return res
 		}
+		if loose := extractLooseJSONFields(trimmed); len(loose) > 0 && strField(loose, "message") != "" {
+			log.Printf("[parseBody] recovered malformed json via loose extractor, len=%d err=%v", len(trimmed), err)
+			return loose
+		}
+		log.Printf("[parseBody] json unmarshal failed: %v (len=%d)", err, len(trimmed))
+	}
+
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/x-www-form-urlencoded") || (trimmed[0] != '{' && bytes.Contains(trimmed, []byte("="))) {
+		if vals, err := url.ParseQuery(string(trimmed)); err == nil && len(vals) > 0 {
+			hasKnown := false
+			for k, v := range vals {
+				if len(v) > 0 {
+					res[k] = v[0]
+					switch k {
+					case "message", "markdown", "user_id", "group_id", "title", "content", "text":
+						hasKnown = true
+					}
+				}
+			}
+			if strings.Contains(ct, "application/x-www-form-urlencoded") || hasKnown {
+				return res
+			}
+			res = map[string]any{}
+		}
+	}
+
+	if strings.HasPrefix(ct, "text/plain") || (trimmed[0] != '{' && len(trimmed) > 0) {
+		log.Printf("[parseBody] fallback raw body as message, ct=%q len=%d", ct, len(trimmed))
+		res["message"] = string(trimmed)
 	}
 	return res
 }
@@ -488,8 +596,24 @@ func dispatchSend(w http.ResponseWriter, r *http.Request, body map[string]any, t
 	}
 
 	msgRaw, exists := body["message"]
-	if !exists {
-		msgRaw = r.URL.Query().Get("message")
+	if !exists || strings.TrimSpace(fmt.Sprint(msgRaw)) == "" {
+		if qm := r.URL.Query().Get("message"); strings.TrimSpace(qm) != "" {
+			msgRaw = qm
+		} else {
+			title := strings.TrimSpace(strField(body, "title"))
+			content := strings.TrimSpace(strField(body, "content"))
+			if content == "" {
+				content = strings.TrimSpace(strField(body, "text"))
+			}
+			switch {
+			case title != "" && content != "":
+				msgRaw = title + "\n" + content
+			case content != "":
+				msgRaw = content
+			case title != "":
+				msgRaw = title
+			}
+		}
 	}
 	text, imgURL, imgB64 := extractSegments(msgRaw)
 	var res map[string]any
@@ -543,7 +667,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			"retcode": 0,
 			"data": map[string]any{
 				"app_name":         "qqbot-go",
-				"app_version":      "1.2.0",
+				"app_version":      "1.2.1",
 				"protocol_version": "v11",
 			},
 		})
